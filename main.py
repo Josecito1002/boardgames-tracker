@@ -1733,6 +1733,34 @@ def avisar_sesion_bloqueada(vistos, ruta):
         vistos.add(marca)
 
 
+# Arreglo de una sola vez sobre vistos.json (se aplica en la primera corrida
+# y deja la marca para no repetirse). Va en el código y no editando el
+# archivo porque el workflow reescribe vistos.json en cada corrida y el
+# cambio chocaría al hacer merge.
+# - Las dos entradas share_ se guardaron el 20 y 21 de nov desde la página de
+#   verificación de Facebook, no desde las publicaciones: se quitan para que
+#   se lean de verdad cuando la sesión vuelva a funcionar.
+# - 3778687745613381 sí se envió bien el 20 de nov y se volvió a liberar por
+#   el reenvío forzado; se marca de nuevo como visto para no recibirlo otra vez.
+LIMPIEZA_VISTOS = {
+    "marca": "LIMPIEZA_2026_12_AVISOS_REPETIDOS",
+    "quitar": ["share_1EtvvX7izt", "share_19yrhVsL8N"],
+    "agregar": ["3778687745613381"],
+}
+
+
+def aplicar_limpieza_vistos(vistos):
+    marca = LIMPIEZA_VISTOS["marca"]
+    if marca in vistos:
+        return
+    for x in LIMPIEZA_VISTOS["quitar"]:
+        vistos.discard(x)
+    for x in LIMPIEZA_VISTOS["agregar"]:
+        vistos.add(x)
+    vistos.add(marca)
+    print("🧹 Limpieza única de vistos.json aplicada.", flush=True)
+
+
 def raspar():
     vistos = set()
     if os.path.exists("vistos.json"):
@@ -1742,6 +1770,7 @@ def raspar():
         except Exception:
             pass
 
+    aplicar_limpieza_vistos(vistos)
     liberados = olvidar_ids_forzados(vistos)
     sesion_bloqueada = None
 

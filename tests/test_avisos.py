@@ -80,3 +80,12 @@ def test_reenvio_fallido_se_reintenta(monkeypatch):
     liberados = main.olvidar_ids_forzados(vistos)
     main.marcar_reenvios_hechos(vistos, liberados)  # no se volvió a enviar
     assert "REENVIADO_555" not in vistos
+
+
+def test_limpieza_de_vistos_es_de_una_vez():
+    vistos = {"share_1EtvvX7izt", "share_19yrhVsL8N", "otro"}
+    main.aplicar_limpieza_vistos(vistos)
+    assert "share_1EtvvX7izt" not in vistos and "3778687745613381" in vistos
+    vistos.add("share_19yrhVsL8N")  # si vuelve a aparecer después, se respeta
+    main.aplicar_limpieza_vistos(vistos)
+    assert "share_19yrhVsL8N" in vistos
