@@ -115,11 +115,12 @@ PALABRAS_CLAVE_JUEGO = [
 # Ojo: esto solo desbloquea el ID; la publicación además tiene que seguir
 # apareciendo en el grupo o en la búsqueda para que el scraper la encuentre.
 # Si ya no aparece, usa URLS_PRIORITARIAS con su enlace directo.
-FORZAR_REENVIO_IDS = [
-    # Se registró leyendo el OCR de las capturas y salió corrupto; ahora se
-    # lee la hoja que enlaza la publicación. Quitar tras la próxima corrida.
-    "3778687745613381",
-]
+# El reenvío es de UNA sola vez: cuando sale bien se guarda la marca
+# "REENVIADO_<id>" en vistos.json y las corridas siguientes ya no lo
+# desbloquean, aunque el ID se quede en esta lista. (Antes el ID se sacaba
+# del historial en cada corrida y la misma publicación llegaba 4 veces al
+# día.) Para pedir otro reenvío del mismo ID, borra su marca de vistos.json.
+FORZAR_REENVIO_IDS = []
 
 # Descartar las publicaciones de gente que BUSCA un juego ("Busco Bang!
 # Reloaded, nuevo o usado") en vez de venderlo. Ponlo en False si también
@@ -200,6 +201,62 @@ ASUNTO_CORRIDA_COMPLETADA = "[Marketplace Scraper] Corrida completada"
 
 # Se llena durante la corrida con los IDs efectivamente notificados.
 PUBLICACIONES_NOTIFICADAS = []
+
+# Rutas a las que Facebook manda la sesión cuando la cookie dejó de servir
+# (verificación de seguridad, inicio de sesión, recuperación de cuenta).
+# Si una página termina ahí, nada de lo que se lea es una publicación real.
+RUTAS_SESION_BLOQUEADA = (
+    "/checkpoint/",
+    "/login",
+    "/recover/",
+    "/two_step_verification/",
+)
+
+
+class SesionBloqueada(Exception):
+    """Facebook redirigió a verificación o inicio de sesión."""
+
+
+def revisar_sesion(page):
+    """Corta la corrida si Facebook mandó la página a verificación/login.
+
+    Sin esto el scraper seguía como si nada: guardaba la página de
+    verificación como si fuera la publicación (correos con 'Juegos detectados
+    (0)' y el enlace a /checkpoint/) y la marcaba como vista.
+    """
+    ruta = urllib.parse.urlparse(page.url).path.lower()
+    if any(ruta.startswith(r) or r in ruta for r in RUTAS_SESION_BLOQUEADA):
+        raise SesionBloqueada(ruta)
+
+
+def ya_visto(vistos, pid):
+    """Una publicación del grupo puede guardarse como '123' o 'GRUPO_123'
+    según por dónde entró (prioritaria o grupo). Cualquiera de las dos
+    cuenta como vista, para no avisar dos veces la misma."""
+    base = str(pid)
+    if base.startswith("GRUPO_"):
+        base = base[len("GRUPO_"):]
+    return base in vistos or f"GRUPO_{base}" in vistos
+
+
+# Parámetros que sí identifican la publicación y no se deben quitar.
+PARAMETROS_URL_A_CONSERVAR = {"story_fbid", "fbid", "id", "set"}
+
+
+def limpiar_url_publicacion(url):
+    """Quita los parámetros de rastreo (rdid, share_url, mibextid...) que
+    Facebook agrega en cada visita, para que el enlace del correo sea el
+    mismo de una corrida a otra."""
+    partes = urllib.parse.urlsplit(url)
+    query = [
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(partes.query, keep_blank_values=True)
+        if k in PARAMETROS_URL_A_CONSERVAR
+    ]
+    return urllib.parse.urlunsplit(
+        (partes.scheme, partes.netloc, partes.path,
+         urllib.parse.urlencode(query), "")
+    )
 
 # Cuántas publicaciones nuevas procesar como máximo por corrida.
 # Cada una implica abrirla, descargar fotos, pasarles OCR y enviar el correo,
@@ -1318,6 +1375,7 @@ def resolver_url_grupo(page, url_grupo):
     # lo visitamos y vemos a dónde redirige Facebook.
     page.goto(url_grupo, timeout=40000, wait_until="domcontentloaded")
     page.wait_for_timeout(2000)
+    revisar_sesion(page)
 
     if re.search(r"facebook\.com/groups/[^/?]+", page.url):
         return _normalizar(page.url)
@@ -1342,6 +1400,7 @@ def raspar_grupo(page, url_grupo, vistos, max_posts=MAX_POSTS_GRUPO):
 
         page.goto(url_resuelta, timeout=40000, wait_until="domcontentloaded")
         page.wait_for_timeout(4000)
+        revisar_sesion(page)
 
         try:
             page.keyboard.press("Escape")
@@ -1499,7 +1558,7 @@ def raspar_grupo(page, url_grupo, vistos, max_posts=MAX_POSTS_GRUPO):
         for pid, url_post in candidatos:
             iid = f"GRUPO_{pid}"
             if (
-                iid not in vistos
+                not ya_visto(vistos, pid)
                 and pid not in [p[0] for p in posts_pendientes]
                 and pid != "0"
             ):
@@ -1514,6 +1573,7 @@ def raspar_grupo(page, url_grupo, vistos, max_posts=MAX_POSTS_GRUPO):
             try:
                 page.goto(post_url, timeout=25000, wait_until="domcontentloaded")
                 page.wait_for_timeout(2500)
+                revisar_sesion(page)
 
                 # Si el ID no era una publicación real, Facebook redirige al
                 # feed del grupo y se acabaría leyendo el mismo contenido una
@@ -1568,18 +1628,27 @@ def raspar_grupo(page, url_grupo, vistos, max_posts=MAX_POSTS_GRUPO):
                 for f in fotos:
                     if os.path.exists(f):
                         os.remove(f)
+            except SesionBloqueada:
+                raise
             except Exception as ep:
                 print(f"   Error procesando post {pid}: {ep}", flush=True)
 
             time.sleep(4)
+    except SesionBloqueada:
+        raise
     except Exception as e:
         print(f"Error al raspar el grupo: {e}", flush=True)
 
 
 def olvidar_ids_forzados(vistos):
-    """Saca de vistos los IDs marcados para reenvío en FORZAR_REENVIO_IDS."""
+    """Saca de vistos los IDs marcados para reenvío en FORZAR_REENVIO_IDS.
+
+    Devuelve los IDs base que se liberaron, para marcarlos como
+    REENVIADO_<id> al final si el reenvío salió bien.
+    """
     pedidos = 0
     sacados = []
+    liberados = []
     for entrada in FORZAR_REENVIO_IDS:
         base = str(entrada).strip()
         if not base:
@@ -1587,12 +1656,17 @@ def olvidar_ids_forzados(vistos):
         pedidos += 1
         if base.startswith("GRUPO_"):
             base = base[len("GRUPO_"):]
+        if f"REENVIADO_{base}" in vistos:
+            # Ya se reenvió en una corrida anterior: no se repite.
+            continue
         # No se sabe de qué fuente venía el ID, así que se prueban las dos
         # formas con que se guarda.
         for variante in (base, f"GRUPO_{base}"):
             if variante in vistos:
                 vistos.discard(variante)
                 sacados.append(variante)
+                if base not in liberados:
+                    liberados.append(base)
 
     if pedidos:
         # Sin enmascarar: son IDs de publicaciones, igual que los que ya se
@@ -1603,7 +1677,88 @@ def olvidar_ids_forzados(vistos):
             f" sacados del historial ({detalle}).",
             flush=True,
         )
-    return vistos
+    return liberados
+
+
+def marcar_reenvios_hechos(vistos, liberados):
+    """Si un ID liberado volvió a quedar en vistos, es que se reenvió bien en
+    esta corrida: se deja la marca para no volver a liberarlo nunca más."""
+    for base in liberados:
+        if ya_visto(vistos, base):
+            vistos.add(f"REENVIADO_{base}")
+            print(f"♻️ Reenvío de {base} hecho; no se repetirá.", flush=True)
+
+
+def avisar_sesion_bloqueada(vistos, ruta):
+    """Avisa (una vez al día como mucho) que Facebook pidió verificación.
+
+    Hasta que se renueve el secret FB_COOKIES el scraper no puede ver nada,
+    así que conviene enterarse en vez de recibir correos vacíos.
+    """
+    print(
+        f"⛔ Facebook mandó la sesión a {ruta}: la cookie de FB_COOKIES ya no"
+        " sirve (verificación o inicio de sesión). Se corta la corrida sin"
+        " marcar la verificación como publicación. Entra a Facebook con esa cuenta en tu"
+        " navegador, pasa la verificación y vuelve a exportar las cookies al"
+        " secret FB_COOKIES.",
+        flush=True,
+    )
+    hoy = time.strftime("%Y-%m-%d")
+    marca = f"ALERTA_SESION_{hoy}"
+    if marca in vistos:
+        return
+    for vieja in [v for v in vistos if v.startswith("ALERTA_SESION_")]:
+        vistos.discard(vieja)
+    mensaje = (
+        "⛔ Scraper de juegos de mesa: Facebook está pidiendo verificación"
+        " a la cuenta de FB_COOKIES, así que no se pudo revisar nada.\n"
+        "Entra a Facebook con esa cuenta, pasa la verificación y actualiza el"
+        " secret FB_COOKIES. Este aviso llega como mucho una vez al día."
+    )
+    enviado = enviar_telegram(mensaje)
+    if GMAIL_USER and GMAIL_APP_PASS:
+        try:
+            msg = MIMEText(mensaje, "plain", "utf-8")
+            msg["Subject"] = "[Marketplace Scraper] Sesión de Facebook bloqueada"
+            msg["From"] = f"Marketplace Scraper <{GMAIL_USER}>"
+            msg["To"] = GMAIL_USER
+            context = ssl.create_default_context()
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=context) as server:
+                server.login(GMAIL_USER, GMAIL_APP_PASS)
+                server.sendmail(GMAIL_USER, GMAIL_USER, msg.as_string())
+            enviado = True
+        except Exception as e:
+            print(f"Error al enviar el aviso de sesión: {e}", flush=True)
+    if enviado:
+        vistos.add(marca)
+
+
+# Arreglo de una sola vez sobre vistos.json (se aplica en la primera corrida
+# y deja la marca para no repetirse). Va en el código y no editando el
+# archivo porque el workflow reescribe vistos.json en cada corrida y el
+# cambio chocaría al hacer merge.
+# - Las dos entradas share_ se guardaron el 20 y 21 de nov desde la página de
+#   verificación de Facebook, no desde las publicaciones: se quitan para que
+#   se lean de verdad cuando la sesión vuelva a funcionar.
+# - 3778687745613381 sí se envió bien el 20 de nov y se volvió a liberar por
+#   el reenvío forzado; se marca de nuevo como visto para no recibirlo otra vez.
+LIMPIEZA_VISTOS = {
+    "marca": "LIMPIEZA_2026_12_AVISOS_REPETIDOS",
+    "quitar": ["share_1EtvvX7izt", "share_19yrhVsL8N"],
+    "agregar": ["3778687745613381"],
+}
+
+
+def aplicar_limpieza_vistos(vistos):
+    marca = LIMPIEZA_VISTOS["marca"]
+    if marca in vistos:
+        return
+    for x in LIMPIEZA_VISTOS["quitar"]:
+        vistos.discard(x)
+    for x in LIMPIEZA_VISTOS["agregar"]:
+        vistos.add(x)
+    vistos.add(marca)
+    print("🧹 Limpieza única de vistos.json aplicada.", flush=True)
 
 
 def raspar():
@@ -1615,7 +1770,9 @@ def raspar():
         except Exception:
             pass
 
-    olvidar_ids_forzados(vistos)
+    aplicar_limpieza_vistos(vistos)
+    liberados = olvidar_ids_forzados(vistos)
+    sesion_bloqueada = None
 
     with sync_playwright() as p:
         b = p.chromium.launch(headless=True)
@@ -1658,157 +1815,175 @@ def raspar():
 
         page = ctx.new_page()
 
-        # 1. PUBLICACIONES PRIORITARIAS (SI EXISTIERAN NUEVAS)
-        for idx, url_prio in enumerate(URLS_PRIORITARIAS, 1):
-            print(f"\nPRIORITARIO {idx}/{len(URLS_PRIORITARIAS)} · Abriendo: {url_prio}", flush=True)
-            try:
-                page.goto(url_prio, timeout=35000, wait_until="domcontentloaded")
-                page.wait_for_timeout(3000)
+        try:
+            # 1. PUBLICACIONES PRIORITARIAS (SI EXISTIERAN NUEVAS)
+            for idx, url_prio in enumerate(URLS_PRIORITARIAS, 1):
+                print(f"\nPRIORITARIO {idx}/{len(URLS_PRIORITARIAS)} · Abriendo: {url_prio}", flush=True)
+                try:
+                    page.goto(url_prio, timeout=35000, wait_until="domcontentloaded")
+                    page.wait_for_timeout(3000)
 
-                real_url = page.url
-                iid = id_desde_url_publicacion(real_url, url_prio)
-                if not iid:
-                    print(
-                        f"   ⚠️ No se pudo deducir un ID de {real_url};"
-                        " se omite para no guardarla con un ID inestable.",
-                        flush=True,
-                    )
-                    continue
-
-                if iid in vistos:
-                    print(f"   Ya notificado antes (ID {iid}), se omite.", flush=True)
-                    continue
-
-                expandir_todo_el_texto(page)
-
-                main_el = page.query_selector('div[role="main"]')
-                texto_crudo = main_el.inner_text() if main_el else page.inner_text("body")
-                texto_limpio = limpiar_texto_marketplace(texto_crudo)
-
-                fotos = descargar_fotos_reales(page, iid)
-                texto_ocr = extraer_texto_de_imagenes(fotos) if fotos else ""
-
-                correo_ok = enviar_publicacion_correo(
-                    iid, real_url, texto_limpio, fotos, texto_ocr,
-                    url_hoja=detectar_hoja_enlazada(page),
-                )
-                debe_notificar, motivo = evaluar_alerta_telegram(
-                    f"{texto_limpio}\n{texto_ocr}"
-                )
-                tg_ok = False
-                if debe_notificar:
-                    tg_ok = enviar_telegram(
-                        f"🎯 Prioritaria — {motivo}\nID {iid}\n{real_url}\n\n"
-                        f"{texto_limpio[:300]}"
-                    )
-                if correo_ok or tg_ok:
-                    vistos.add(iid)
-
-                for f in fotos:
-                    if os.path.exists(f):
-                        os.remove(f)
-                time.sleep(4)
-            except Exception as e_prio:
-                print(f"Error en publicación prioritaria {url_prio}: {e_prio}", flush=True)
-
-        # 2. RASTREO EN EL GRUPO DE FACEBOOK GUATEMALA
-        for url_g in URLS_GRUPOS:
-            raspar_grupo(page, url_g, vistos)
-
-        # 3. BARRIDO DE TÉRMINOS EN MARKETPLACE (Juegos de mesa y D&D)
-        for termino in TERMINOS_BUSQUEDA:
-            url_encoded = urllib.parse.quote(termino)
-            url_busqueda = (
-                "https://www.facebook.com/marketplace/mixco-guatemala/search/"
-                f"?query={url_encoded}&sortBy=creation_time_descend"
-            )
-            print(f"\n🔍 Buscando en Marketplace: '{termino}'...", flush=True)
-
-            try:
-                page.goto(url_busqueda, timeout=45000, wait_until="domcontentloaded")
-                page.wait_for_timeout(3000)
-
-                for _ in range(4):
-                    page.evaluate("window.scrollBy(0, 1500)")
-                    page.wait_for_timeout(1500)
-
-                enlaces = page.query_selector_all('a[href*="/marketplace/item/"], a[href*="/item/"]')
-                iids_pendientes = []
-                for a in enlaces:
-                    href = a.get_attribute("href") or ""
-                    txt = a.inner_text().strip()
-                    m = re.search(r"/item/(\d+)", href)
-                    if m:
-                        iid = m.group(1)
-                        # AQUÍ SE APLICA EL FILTRO PASANDO EL TÉRMINO DE BÚSQUEDA ACTUAL
-                        if (
-                            iid not in vistos
-                            and iid not in iids_pendientes
-                            and es_publicacion_valida(txt, termino_busqueda=termino)
-                        ):
-                            iids_pendientes.append(iid)
-
-                total_termino = min(len(iids_pendientes), MAX_POSTS_MARKETPLACE)
-                print(f"   Nuevos avisos para '{termino}': {total_termino}", flush=True)
-
-                for idx, iid in enumerate(iids_pendientes[:total_termino], 1):
-                    post_url = f"https://www.facebook.com/marketplace/item/{iid}/"
-                    print(f"   {idx}/{total_termino} · Abriendo ID {iid}...", flush=True)
-
-                    try:
-                        page.goto(post_url, timeout=20000, wait_until="domcontentloaded")
-                        page.wait_for_timeout(2000)
-
-                        expandir_todo_el_texto(page)
-
-                        main_el = page.query_selector('div[role="main"]')
-                        texto_crudo = main_el.inner_text() if main_el else page.inner_text("body")
-
-                        # VALIDACIÓN FINAL DEL CONTENIDO COMPLETO
-                        if not es_publicacion_valida(texto_crudo, termino_busqueda=termino):
-                            motivo_descarte = (
-                                "es alguien buscando un juego, no vendiéndolo"
-                                if es_publicacion_de_busqueda(texto_crudo)
-                                else "no pasó el filtro de contenido"
-                            )
-                            print(f"      ↩️ Descartada: {motivo_descarte}.", flush=True)
-                            vistos.add(iid)
-                            continue
-
-                        texto_limpio = limpiar_texto_marketplace(texto_crudo)
-                        fotos = descargar_fotos_reales(page, iid)
-                        texto_ocr = extraer_texto_de_imagenes(fotos) if fotos else ""
-
-                        correo_ok = enviar_publicacion_correo(
-                            iid, post_url, texto_limpio, fotos, texto_ocr,
-                            url_hoja=detectar_hoja_enlazada(page),
+                    revisar_sesion(page)
+                    real_url = limpiar_url_publicacion(page.url)
+                    iid = id_desde_url_publicacion(real_url, url_prio)
+                    if not iid:
+                        print(
+                            f"   ⚠️ No se pudo deducir un ID de {real_url};"
+                            " se omite para no guardarla con un ID inestable.",
+                            flush=True,
                         )
-                        debe_notificar, motivo = evaluar_alerta_telegram(
-                            f"{texto_limpio}\n{texto_ocr}"
+                        continue
+
+                    if iid in vistos or ya_visto(vistos, iid):
+                        print(f"   Ya notificado antes (ID {iid}), se omite.", flush=True)
+                        continue
+
+                    expandir_todo_el_texto(page)
+
+                    main_el = page.query_selector('div[role="main"]')
+                    texto_crudo = main_el.inner_text() if main_el else page.inner_text("body")
+                    texto_limpio = limpiar_texto_marketplace(texto_crudo)
+
+                    fotos = descargar_fotos_reales(page, iid)
+                    texto_ocr = extraer_texto_de_imagenes(fotos) if fotos else ""
+
+                    correo_ok = enviar_publicacion_correo(
+                        iid, real_url, texto_limpio, fotos, texto_ocr,
+                        url_hoja=detectar_hoja_enlazada(page),
+                    )
+                    debe_notificar, motivo = evaluar_alerta_telegram(
+                        f"{texto_limpio}\n{texto_ocr}"
+                    )
+                    tg_ok = False
+                    if debe_notificar:
+                        tg_ok = enviar_telegram(
+                            f"🎯 Prioritaria — {motivo}\nID {iid}\n{real_url}\n\n"
+                            f"{texto_limpio[:300]}"
                         )
-                        tg_ok = False
-                        if debe_notificar:
-                            tg_ok = enviar_telegram(
-                                f"🎲 [{termino.upper()}] {motivo}\nID {iid}\n{post_url}\n\n"
-                                f"{texto_limpio[:300]}"
-                            )
-                        if correo_ok or tg_ok:
-                            vistos.add(iid)
+                    if correo_ok or tg_ok:
+                        vistos.add(iid)
 
-                        for f in fotos:
-                            if os.path.exists(f):
-                                os.remove(f)
-                    except Exception as ep:
-                        print(f"   Error en ID {iid}: {ep}", flush=True)
-
+                    for f in fotos:
+                        if os.path.exists(f):
+                            os.remove(f)
                     time.sleep(4)
-            except Exception as e:
-                print(f"Error en búsqueda '{termino}': {e}", flush=True)
+                except SesionBloqueada:
+                    raise
+                except Exception as e_prio:
+                    print(f"Error en publicación prioritaria {url_prio}: {e_prio}", flush=True)
+
+            # 2. RASTREO EN EL GRUPO DE FACEBOOK GUATEMALA
+            for url_g in URLS_GRUPOS:
+                raspar_grupo(page, url_g, vistos)
+
+            # 3. BARRIDO DE TÉRMINOS EN MARKETPLACE (Juegos de mesa y D&D)
+            for termino in TERMINOS_BUSQUEDA:
+                url_encoded = urllib.parse.quote(termino)
+                url_busqueda = (
+                    "https://www.facebook.com/marketplace/mixco-guatemala/search/"
+                    f"?query={url_encoded}&sortBy=creation_time_descend"
+                )
+                print(f"\n🔍 Buscando en Marketplace: '{termino}'...", flush=True)
+
+                try:
+                    page.goto(url_busqueda, timeout=45000, wait_until="domcontentloaded")
+                    page.wait_for_timeout(3000)
+                    revisar_sesion(page)
+
+                    for _ in range(4):
+                        page.evaluate("window.scrollBy(0, 1500)")
+                        page.wait_for_timeout(1500)
+
+                    enlaces = page.query_selector_all('a[href*="/marketplace/item/"], a[href*="/item/"]')
+                    iids_pendientes = []
+                    for a in enlaces:
+                        href = a.get_attribute("href") or ""
+                        txt = a.inner_text().strip()
+                        m = re.search(r"/item/(\d+)", href)
+                        if m:
+                            iid = m.group(1)
+                            # AQUÍ SE APLICA EL FILTRO PASANDO EL TÉRMINO DE BÚSQUEDA ACTUAL
+                            if (
+                                iid not in vistos
+                                and iid not in iids_pendientes
+                                and es_publicacion_valida(txt, termino_busqueda=termino)
+                            ):
+                                iids_pendientes.append(iid)
+
+                    total_termino = min(len(iids_pendientes), MAX_POSTS_MARKETPLACE)
+                    print(f"   Nuevos avisos para '{termino}': {total_termino}", flush=True)
+
+                    for idx, iid in enumerate(iids_pendientes[:total_termino], 1):
+                        post_url = f"https://www.facebook.com/marketplace/item/{iid}/"
+                        print(f"   {idx}/{total_termino} · Abriendo ID {iid}...", flush=True)
+
+                        try:
+                            page.goto(post_url, timeout=20000, wait_until="domcontentloaded")
+                            page.wait_for_timeout(2000)
+                            revisar_sesion(page)
+
+                            expandir_todo_el_texto(page)
+
+                            main_el = page.query_selector('div[role="main"]')
+                            texto_crudo = main_el.inner_text() if main_el else page.inner_text("body")
+
+                            # VALIDACIÓN FINAL DEL CONTENIDO COMPLETO
+                            if not es_publicacion_valida(texto_crudo, termino_busqueda=termino):
+                                motivo_descarte = (
+                                    "es alguien buscando un juego, no vendiéndolo"
+                                    if es_publicacion_de_busqueda(texto_crudo)
+                                    else "no pasó el filtro de contenido"
+                                )
+                                print(f"      ↩️ Descartada: {motivo_descarte}.", flush=True)
+                                vistos.add(iid)
+                                continue
+
+                            texto_limpio = limpiar_texto_marketplace(texto_crudo)
+                            fotos = descargar_fotos_reales(page, iid)
+                            texto_ocr = extraer_texto_de_imagenes(fotos) if fotos else ""
+
+                            correo_ok = enviar_publicacion_correo(
+                                iid, post_url, texto_limpio, fotos, texto_ocr,
+                                url_hoja=detectar_hoja_enlazada(page),
+                            )
+                            debe_notificar, motivo = evaluar_alerta_telegram(
+                                f"{texto_limpio}\n{texto_ocr}"
+                            )
+                            tg_ok = False
+                            if debe_notificar:
+                                tg_ok = enviar_telegram(
+                                    f"🎲 [{termino.upper()}] {motivo}\nID {iid}\n{post_url}\n\n"
+                                    f"{texto_limpio[:300]}"
+                                )
+                            if correo_ok or tg_ok:
+                                vistos.add(iid)
+
+                            for f in fotos:
+                                if os.path.exists(f):
+                                    os.remove(f)
+                        except SesionBloqueada:
+                            raise
+                        except Exception as ep:
+                            print(f"   Error en ID {iid}: {ep}", flush=True)
+
+                        time.sleep(4)
+                except SesionBloqueada:
+                    raise
+                except Exception as e:
+                    print(f"Error en búsqueda '{termino}': {e}", flush=True)
+        except SesionBloqueada as sb:
+            sesion_bloqueada = str(sb)
 
         b.close()
 
+    if sesion_bloqueada:
+        avisar_sesion_bloqueada(vistos, sesion_bloqueada)
+    marcar_reenvios_hechos(vistos, liberados)
+
+    # Ordenado, para que cada commit del workflow muestre solo lo que cambió
+    # (con el set sin ordenar, cada corrida reescribía las 700 líneas).
     with open("vistos.json", "w", encoding="utf-8") as f:
-        json.dump(list(vistos), f, indent=2)
+        json.dump(sorted(vistos), f, indent=2)
 
     # Al final, y solo si hubo algo que notificar: así el análisis posterior
     # se dispara con el historial ya guardado.
